@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Existing tag to rebuild, without v (v<version> must already exist)"
+        required: true
+        type: string
+      force:
+        description: "Replace an immutable tag that GHCR already has"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="$GITHUB_REF_NAME"
+          fi
+          version="${version#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-r[0-9]+)?$ ]]; then
+            echo "Version must look like 3.5.4 or 3.5.4-r2, got: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+      # Checkout the tag, then build that checkout. bake-action's default Git
+      # context would build the workflow ref instead, which is wrong for a
+      # workflow_dispatch rebuild.
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Plan tags
+        id: plan
+        run: bash scripts/plan-release.sh "${{ steps.tag.outputs.version }}"
+
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to overwrite an existing tag
+        if: github.event_name == 'workflow_dispatch' && inputs.force != true
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE}:${VERSION}"
+          if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+            echo "${image} is already in GHCR. Re-run the tag workflow, or dispatch with force enabled to replace it." >&2
+            exit 1
+          fi
+
+      - name: Build and push
+        id: bake
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: docker-bake.hcl
+          targets: image
+          push: true
+          provenance: mode=max
+          sbom: true
+          set: |
+            image.cache-from=type=gha
+            image.cache-to=type=gha,mode=max
+          vars: |
+            IMAGE=${{ steps.plan.outputs.image }}
+            VERSION=${{ steps.plan.outputs.version }}
+            EXTRA_TAGS=${{ steps.plan.outputs.extra }}
+            REVISION=${{ steps.plan.outputs.revision }}
+            CREATED=${{ steps.plan.outputs.created }}
+            BASE_NAME=couchdb:${{ steps.plan.outputs.base }}
+            BASE_DIGEST=${{ steps.plan.outputs.digest }}
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.plan.outputs.source_date_epoch }}
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign image
+        id: sign
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+          METADATA: ${{ steps.bake.outputs.metadata }}
+        run: |
+          set -euo pipefail
+          digest=$(jq -r '.image["containerimage.digest"] // empty' <<<"$METADATA")
+          if [ -z "$digest" ]; then
+            echo "containerimage.digest missing from bake metadata" >&2
+            jq . <<<"$METADATA" >&2 || true
+            exit 1
+          fi
+          cosign sign --yes "${IMAGE}@${digest}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          BASE: ${{ steps.plan.outputs.base }}
+          BASE_DIGEST: ${{ steps.plan.outputs.digest }}
+          DIGEST: ${{ steps.sign.outputs.digest }}
+          EXTRA: ${{ steps.plan.outputs.extra }}
+          FLOAT: ${{ steps.plan.outputs.float }}
+          PREVIOUS: ${{ steps.plan.outputs.previous }}
+          REVISION: ${{ steps.plan.outputs.revision }}
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          {
+            printf 'CouchDB %s (`%s`) with LiveSync settings.\n\n' "$BASE" "$BASE_DIGEST"
+            printf 'Image: `%s:%s`\n' "$IMAGE" "$VERSION"
+            printf 'Digest: `%s`\n\n' "$DIGEST"
+            echo "Tags:"
+            echo
+            printf -- '- `%s:%s`\n' "$IMAGE" "$VERSION"
+            IFS=',' read -ra tags <<<"$EXTRA"
+            for tag in "${tags[@]}"; do
+              printf -- '- `%s:%s`\n' "$IMAGE" "$tag"
+            done
+            echo
+            if [ "$FLOAT" = "true" ]; then
+              printf 'Floating tags `%s`, `%s`, and `latest` point at this release.\n\n' "${BASE%.*}" "${BASE%%.*}"
+            else
+              printf 'Floating tags were left unchanged; this is not the newest `v*` tag.\n\n'
+            fi
+            printf 'Verify:\n\n```sh\n'
+            printf 'cosign verify \\\n'
+            printf '  --certificate-identity-regexp '\''%s'\'' \\\n' "^https://github.com/${GITHUB_REPOSITORY}/\\.github/workflows/release\\.yml@"
+            printf '  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\n'
+            printf '  %s:%s\n' "$IMAGE" "$VERSION"
+            printf '```\n'
+          } >"$notes"
+
+          changelog_args=(-f "tag_name=${TAG}" -f "target_commitish=${REVISION}")
+          if [ -n "$PREVIOUS" ]; then
+            changelog_args+=(-f "previous_tag_name=${PREVIOUS}")
+          fi
+          if changelog=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" "${changelog_args[@]}" --jq .body); then
+            printf '\n%s\n' "$changelog" >>"$notes"
+          else
+            echo "Could not generate changelog; publishing the release without one." >&2
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$notes"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            gh release create "$TAG" --target "$REVISION" --title "$TAG" --notes-file "$notes"
+          else
+            echo "No GitHub Release for ${TAG}; image was pushed." >&2
+          fi

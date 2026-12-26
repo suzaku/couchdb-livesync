@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check base image pin
+        run: bash scripts/plan-release.sh --check
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Parse bake definition
+        run: docker buildx bake --print image local >/dev/null
+
+      - name: Build native image
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          targets: local
+          # Smoke-test the Dockerfile. Do not load or push.
+          set: |
+            local.output=type=cacheonly

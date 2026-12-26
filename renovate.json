@@ -1,0 +1,17 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "packageRules": [
+    {
+      "description": "CouchDB base image. A version change is a new release line; a digest change is an upstream rebuild of the same tag. Merging does not publish.",
+      "matchDatasources": ["docker"],
+      "matchDepNames": ["couchdb"],
+      "pinDigests": true,
+      "commitMessageTopic": "couchdb base image",
+      "labels": ["docker"],
+      "prBodyNotes": [
+        "Merging this does not publish an image. After it lands on main, tag `v<couchdb-version>` for a new upstream version, or `v<couchdb-version>-rN` for a rebuild of the same version, then push the tag."
+      ]
+    }
+  ]
+}
