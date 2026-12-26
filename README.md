@@ -29,10 +29,8 @@ Changing `COUCHDB_PASSWORD` after the first successful boot does not replace the
 
 ## Local build
 
-From the repo root:
-
 ```sh
-docker build -f couchdb-livesync/Dockerfile -t couchdb-livesync .
+docker build -t couchdb-livesync .
 docker run --rm -p 5984:5984 \
   -e COUCHDB_USER=satoru \
   -e COUCHDB_PASSWORD=secret \

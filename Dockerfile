@@ -1,7 +1,7 @@
 # CouchDB for Obsidian Self-hosted LiveSync.
 #
-# Build context is the repo root (what `fly deploy` uploads):
-#   docker build -f couchdb-livesync/Dockerfile -t couchdb-livesync .
+# Build from this directory:
+#   docker build -t couchdb-livesync .
 #
 # Deploy-time configuration is only:
 #   COUCHDB_USER      (fly.toml [env], or -e)
@@ -9,8 +9,8 @@
 
 FROM couchdb:3.5.4
 
-COPY couchdb-livesync/livesync.ini /opt/couchdb/etc/local.d/livesync.ini
-COPY couchdb-livesync/entrypoint.sh /usr/local/bin/livesync-entrypoint.sh
+COPY livesync.ini /opt/couchdb/etc/local.d/livesync.ini
+COPY entrypoint.sh /usr/local/bin/livesync-entrypoint.sh
 
 # Completely replaces the default ini chain. persistence.ini is last so
 # runtime writes survive container replacement. The entrypoint creates it.
